@@ -1,0 +1,229 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function signedIn() { return request.auth != null; }
+    function memberPath(groupId, uid) { return /databases/$(database)/documents/groups/$(groupId)/members/$(uid); }
+    function invitationPath(code) { return /databases/$(database)/documents/groupInvitations/$(code); }
+    function isGroupMember(groupId) { return signedIn() && exists(memberPath(groupId, request.auth.uid)); }
+    function isGroupAdmin(groupId) { return isGroupMember(groupId) && get(memberPath(groupId, request.auth.uid)).data.role == "admin"; }
+    function validDifficultyPoints(difficulty, points) {
+      return (difficulty == "easy" && points == 10) || (difficulty == "medium" && points == 20) || (difficulty == "hard" && points == 30);
+    }
+
+    match /users/{userId} {
+      allow get: if signedIn() && request.auth.uid == userId;
+      allow list: if false;
+      allow create: if signedIn() && request.auth.uid == userId
+        && request.resource.data.uid == userId
+        && request.resource.data.email == request.auth.token.email
+        && request.resource.data.username is string
+        && request.resource.data.username.matches('^[a-z0-9_]{3,20}$')
+        && request.resource.data.displayName is string
+        && request.resource.data.displayName.size() >= 2
+        && request.resource.data.displayName.size() <= 40
+        && request.resource.data.createdAt == request.time
+        && request.resource.data.updatedAt == request.time
+        && getAfter(/databases/$(database)/documents/usernames/$(request.resource.data.username)).data.uid == userId;
+      allow update, delete: if false;
+    }
+    match /usernames/{username} {
+      allow read: if false;
+      allow create: if signedIn() && username.matches('^[a-z0-9_]{3,20}$')
+        && request.resource.data.uid == request.auth.uid
+        && request.resource.data.username == username
+        && request.resource.data.createdAt == request.time
+        && !exists(/databases/$(database)/documents/usernames/$(username))
+        && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.username == username;
+      allow update, delete: if false;
+    }
+    match /groups/{groupId} {
+      allow get: if isGroupMember(groupId);
+      allow list: if false;
+      allow create: if signedIn()
+        && request.resource.data.createdBy == request.auth.uid
+        && request.resource.data.name is string && request.resource.data.name.size() >= 3 && request.resource.data.name.size() <= 40
+        && request.resource.data.description is string && request.resource.data.description.size() <= 300
+        && request.resource.data.memberCount == 1 && request.resource.data.createdAt == request.time
+        && getAfter(memberPath(groupId, request.auth.uid)).data.role == "admin";
+      allow update: if signedIn() && !exists(memberPath(groupId, request.auth.uid))
+        && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["memberCount"])
+        && request.resource.data.memberCount == resource.data.memberCount + 1
+        && getAfter(memberPath(groupId, request.auth.uid)).data.uid == request.auth.uid
+        && getAfter(memberPath(groupId, request.auth.uid)).data.groupId == groupId
+        && getAfter(memberPath(groupId, request.auth.uid)).data.role == "member"
+        && getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode is string
+        && exists(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode))
+        && get(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.groupId == groupId
+        && get(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.expiresAt > request.time
+        && get(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.uses < get(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.maxUses
+        && getAfter(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.uses == get(invitationPath(getAfter(memberPath(groupId, request.auth.uid)).data.joinedViaInviteCode)).data.uses + 1;
+      allow delete: if false;
+
+      match /members/{memberId} {
+        allow get: if isGroupMember(groupId) || (signedIn() && request.auth.uid == memberId);
+        allow list: if isGroupMember(groupId);
+        allow create: if signedIn() && request.auth.uid == memberId
+          && request.resource.data.uid == memberId && request.resource.data.groupId == groupId
+          && request.resource.data.username is string && request.resource.data.displayName is string
+          && request.resource.data.joinedAt == request.time
+          && ((request.resource.data.role == "admin" && getAfter(/databases/$(database)/documents/groups/$(groupId)).data.createdBy == request.auth.uid)
+            || (request.resource.data.role == "member" && request.resource.data.joinedViaInviteCode is string
+              && exists(invitationPath(request.resource.data.joinedViaInviteCode))
+              && get(invitationPath(request.resource.data.joinedViaInviteCode)).data.groupId == groupId
+              && get(invitationPath(request.resource.data.joinedViaInviteCode)).data.expiresAt > request.time
+              && get(invitationPath(request.resource.data.joinedViaInviteCode)).data.uses < get(invitationPath(request.resource.data.joinedViaInviteCode)).data.maxUses
+              && getAfter(invitationPath(request.resource.data.joinedViaInviteCode)).data.uses == get(invitationPath(request.resource.data.joinedViaInviteCode)).data.uses + 1
+              && getAfter(/databases/$(database)/documents/groups/$(groupId)).data.memberCount == get(/databases/$(database)/documents/groups/$(groupId)).data.memberCount + 1));
+        allow update, delete: if false;
+      }
+
+      match /problems/{problemId} {
+        allow get, list: if isGroupMember(groupId);
+        allow create: if isGroupMember(groupId)
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.title is string && request.resource.data.title.size() >= 3 && request.resource.data.title.size() <= 120
+          && request.resource.data.description is string && request.resource.data.description.size() <= 5000
+          && request.resource.data.platform in ["leetcode", "codeforces", "codechef", "geeksforgeeks", "hackerrank", "other", "manual"]
+          && validDifficultyPoints(request.resource.data.difficulty, request.resource.data.points)
+          && request.resource.data.tags is list && request.resource.data.tags.size() <= 10
+          && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time;
+        allow update: if isGroupMember(groupId)
+          && request.resource.data.groupId == resource.data.groupId
+          && request.resource.data.createdBy == resource.data.createdBy
+          && request.resource.data.createdAt == resource.data.createdAt
+          && request.resource.data.updatedAt == request.time
+          && validDifficultyPoints(request.resource.data.difficulty, request.resource.data.points);
+        allow delete: if isGroupMember(groupId);
+      }
+
+      match /challenges/{challengeId} {
+        allow get, list: if isGroupMember(groupId);
+        allow create: if isGroupMember(groupId)
+          && challengeId == request.resource.data.challengeDate
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.challengeDate is string
+          && request.resource.data.challengeDate.matches('^\\d{4}-\\d{2}-\\d{2}$')
+          && exists(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId))
+          && request.resource.data.title == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.title
+          && request.resource.data.description == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.description
+          && request.resource.data.platform == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.platform
+          && request.resource.data.externalUrl == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.externalUrl
+          && request.resource.data.difficulty == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.difficulty
+          && request.resource.data.points == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.points
+          && request.resource.data.createdAt == request.time && request.resource.data.updatedAt == request.time;
+        allow update: if isGroupMember(groupId) && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["updatedAt"])
+          && request.resource.data.updatedAt == request.time;
+        allow delete: if false;
+      }
+
+      match /quests/{questId} {
+        allow get, list: if isGroupMember(groupId);
+        allow create: if isGroupMember(groupId)
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.title is string
+          && request.resource.data.title.size() >= 3
+          && request.resource.data.title.size() <= 80
+          && request.resource.data.description is string
+          && request.resource.data.targetCount is int
+          && request.resource.data.targetCount >= 1
+          && request.resource.data.targetCount <= 100
+          && request.resource.data.createdAt == request.time;
+        allow update, delete: if isGroupMember(groupId) && resource.data.createdBy == request.auth.uid;
+      }
+
+      match /battles/{battleId} {
+        allow get, list: if isGroupMember(groupId);
+        allow create: if isGroupMember(groupId)
+          && request.resource.data.groupId == groupId
+          && request.resource.data.createdBy == request.auth.uid
+          && request.resource.data.title is string
+          && request.resource.data.title.size() >= 3
+          && request.resource.data.title.size() <= 80
+          && request.resource.data.problemIds is list
+          && request.resource.data.problemIds.size() >= 1
+          && request.resource.data.problemIds.size() <= 30
+          && request.resource.data.status == "open"
+          && request.resource.data.createdAt == request.time;
+        allow update: if isGroupMember(groupId)
+          && resource.data.createdBy == request.auth.uid
+          && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["status"])
+          && request.resource.data.status == "closed";
+        allow delete: if isGroupMember(groupId) && resource.data.createdBy == request.auth.uid;
+      }
+
+      match /submissions/{submissionId} {
+        allow get, list: if isGroupMember(groupId);
+        allow create: if isGroupMember(groupId)
+          && request.resource.data.groupId == groupId
+          && request.resource.data.userId == request.auth.uid
+          && request.resource.data.status == "accepted"
+          && request.resource.data.reviewType == "self-reported"
+          && request.resource.data.submissionUrl is string
+          && request.resource.data.submissionUrl.size() <= 2048
+          && request.resource.data.submissionUrl.matches('https://.*')
+          && request.resource.data.pointsAwarded in [10, 20, 30]
+          && request.resource.data.createdAt == request.time
+          && ((request.resource.data.sourceType == "daily"
+              && request.resource.data.challengeId is string
+              && submissionId == "daily_" + request.resource.data.challengeId + "_" + request.auth.uid
+              && exists(/databases/$(database)/documents/groups/$(groupId)/challenges/$(request.resource.data.challengeId))
+              && request.resource.data.problemId == get(/databases/$(database)/documents/groups/$(groupId)/challenges/$(request.resource.data.challengeId)).data.problemId
+              && request.resource.data.pointsAwarded == get(/databases/$(database)/documents/groups/$(groupId)/challenges/$(request.resource.data.challengeId)).data.points)
+            || (request.resource.data.sourceType == "battle"
+              && request.resource.data.battleId is string
+              && submissionId == "battle_" + request.resource.data.battleId + "_" + request.resource.data.problemId + "_" + request.auth.uid
+              && exists(/databases/$(database)/documents/groups/$(groupId)/battles/$(request.resource.data.battleId))
+              && get(/databases/$(database)/documents/groups/$(groupId)/battles/$(request.resource.data.battleId)).data.status == "open"
+              && request.resource.data.problemId in get(/databases/$(database)/documents/groups/$(groupId)/battles/$(request.resource.data.battleId)).data.problemIds
+              && exists(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId))
+              && request.resource.data.pointsAwarded == get(/databases/$(database)/documents/groups/$(groupId)/problems/$(request.resource.data.problemId)).data.points)
+            || (request.resource.data.sourceType == "daily"
+              && request.resource.data.dailyDate is string
+              && request.resource.data.questionCategory in ["dsa", "sql"]
+              && submissionId == "imported_" + request.resource.data.dailyDate + "_" + request.resource.data.questionCategory + "_" + request.auth.uid
+              && request.resource.data.problemId == "sheet_" + request.resource.data.dailyDate + "_" + request.resource.data.questionCategory
+              && request.resource.data.dailyDifficulty in ["easy", "medium", "hard"]
+              && ((request.resource.data.dailyDifficulty == "easy" && request.resource.data.pointsAwarded == 10)
+                || (request.resource.data.dailyDifficulty == "medium" && request.resource.data.pointsAwarded == 20)
+                || (request.resource.data.dailyDifficulty == "hard" && request.resource.data.pointsAwarded == 30))));
+        allow update, delete: if false;
+      }
+    }
+
+    match /groupInvitations/{inviteCode} {
+      allow get: if signedIn();
+      allow list: if false;
+      allow create: if signedIn() && inviteCode.matches('^[A-F0-9]{32}$')
+        && request.resource.data.createdBy == request.auth.uid && request.resource.data.inviteCode == inviteCode
+        && request.resource.data.groupId is string && request.resource.data.expiresAt is timestamp
+        && request.resource.data.expiresAt > request.time && request.resource.data.maxUses == 10
+        && request.resource.data.uses == 0 && request.resource.data.createdAt == request.time
+        && isGroupAdmin(request.resource.data.groupId);
+      allow update: if signedIn() && request.resource.data.diff(resource.data).affectedKeys().hasOnly(["uses"])
+        && request.resource.data.uses == resource.data.uses + 1 && request.resource.data.uses <= resource.data.maxUses
+        && resource.data.expiresAt > request.time && resource.data.uses < resource.data.maxUses
+        && !exists(memberPath(resource.data.groupId, request.auth.uid))
+        && getAfter(memberPath(resource.data.groupId, request.auth.uid)).data.joinedViaInviteCode == inviteCode
+        && getAfter(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.memberCount == get(/databases/$(database)/documents/groups/$(resource.data.groupId)).data.memberCount + 1;
+      allow delete: if false;
+    }
+    match /{path=**}/members/{memberId} { allow list: if signedIn() && resource.data.uid == request.auth.uid; }
+    match /appConfig/{document} {
+      allow get: if signedIn() && document == "dailyQuestions";
+      allow list: if false;
+      allow create, update: if signedIn()
+        && request.auth.uid == "kzBZLhqj3BZhsqg8NJ8KgNI9rvk2"
+        && document == "dailyQuestions"
+        && request.resource.data.dsaUrl is string
+        && request.resource.data.dsaUrl.matches('https://.*')
+        && request.resource.data.sqlUrl is string
+        && request.resource.data.sqlUrl.matches('https://.*');
+      allow delete: if signedIn() && request.auth.uid == "kzBZLhqj3BZhsqg8NJ8KgNI9rvk2" && document == "dailyQuestions";
+    }
+
+    match /{document=**} { allow read, write: if false; }
+  }
+}

@@ -1,0 +1,8 @@
+import { auth, db } from "../lib/firebase";
+import { collection, deleteDoc, doc, getDoc, getDocs, orderBy, query, serverTimestamp, setDoc } from "firebase/firestore";
+import type { DailyChallenge } from "../types/challenge";
+import type { Problem } from "../types/problem";
+function uid(){const user=auth.currentUser;if(!user)throw new Error("Sign in to continue.");return user.uid;}
+export async function getChallenges(groupId:string):Promise<DailyChallenge[]>{uid();const snap=await getDocs(query(collection(db,"groups",groupId,"challenges"),orderBy("challengeDate","desc")));return snap.docs.map(d=>({id:d.id,...d.data()} as DailyChallenge));}
+export async function createChallenge(groupId:string,problemId:string,challengeDate:string){const userId=uid();if(!/^\d{4}-\d{2}-\d{2}$/.test(challengeDate))throw new Error("Choose a valid challenge date.");const problemSnap=await getDoc(doc(db,"groups",groupId,"problems",problemId));if(!problemSnap.exists())throw new Error("That problem is no longer in the library.");const p=problemSnap.data() as Problem;const existing=await getDoc(doc(db,"groups",groupId,"challenges",challengeDate));if(existing.exists())throw new Error("A challenge already exists for this date.");const ref=doc(db,"groups",groupId,"challenges",challengeDate);await setDoc(ref,{groupId,problemId,title:p.title,description:p.description,difficulty:p.difficulty,points:p.points,platform:p.platform,externalUrl:p.externalUrl||null,challengeDate,createdBy:userId,createdAt:serverTimestamp(),updatedAt:serverTimestamp()});return ref.id;}
+export async function deleteChallenge(groupId:string,challengeId:string){uid();await deleteDoc(doc(db,"groups",groupId,"challenges",challengeId));}
